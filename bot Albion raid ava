@@ -1,0 +1,1210 @@
+# =====================================================
+# BOT RAID + ECONOMIE + PAYOUT — VERSION COMPLETE
+# =====================================================
+import discord
+from discord.ext import commands
+from discord import app_commands
+import sqlite3, json, traceback, os
+from datetime import datetime, timedelta
+ 
+# =====================================================
+# CONFIGURATION
+# =====================================================
+TOKEN = os.environ.get("DISCORD_TOKEN")
+if not TOKEN:
+    try:
+        with open("token.txt", "r", encoding="utf-8") as f:
+            TOKEN = f.read().strip()
+    except FileNotFoundError:
+        raise RuntimeError("❌ DISCORD_TOKEN non trouvé dans les variables d'environnement ni dans token.txt")
+if not TOKEN:
+    raise RuntimeError("❌ DISCORD_TOKEN est vide.")
+ 
+DB_PATH = "economy.sqlite"
+PING_CHANNEL_LINK = "https://discord.com/channels/1374673207205826621/1432410818477162559/1434316532892176404"
+ 
+RAID_DURATION_HOURS = 2
+MASS_UP_OFFSET_MIN = 30
+RAID_MANAGER_ROLE_ID = 1469678632023884081
+ 
+intents = discord.Intents.all()
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+ 
+# =====================================================
+# OUTILS GÉNÉRAUX
+# =====================================================
+def fmt(n:int)->str:
+    return f"{int(n):,}".replace(","," ")
+ 
+def parse_int_fr(s:str)->int:
+    s=(s or "").strip()
+    if not s:return 0
+    s=s.replace(" ","").replace(".","").replace(",","")
+    return int(s)
+ 
+def fmt_short(n:int)->str:
+    n=int(n)
+    if abs(n)>=1_000_000:return f"{n/1_000_000:.2f}M"
+    if abs(n)>=1_000:return f"{n/1_000:.1f}K"
+    return str(n)
+ 
+def is_admin(m):
+    if not isinstance(m,discord.Member):return False
+    p=m.guild_permissions
+    return bool(p.administrator or p.manage_guild or p.manage_messages)
+ 
+async def deny(i):
+    msg="⛔ Admins uniquement."
+    if isinstance(i,commands.Context):return await i.send(msg)
+    if i.response.is_done():await i.followup.send(msg,ephemeral=True)
+    else:await i.response.send_message(msg,ephemeral=True)
+ 
+# =====================================================
+# DATABASE
+# =====================================================
+def _connect()->sqlite3.Connection:
+    c=sqlite3.connect(DB_PATH,timeout=30,check_same_thread=False)
+    c.execute("PRAGMA journal_mode=WAL;")
+    c.execute("PRAGMA synchronous=NORMAL;")
+    return c
+ 
+def migrate_db():
+    c=_connect()
+    c.execute("""CREATE TABLE IF NOT EXISTS balances(
+        user_id INTEGER PRIMARY KEY,
+        balance INTEGER NOT NULL DEFAULT 0
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS raids(
+        message_id INTEGER PRIMARY KEY,
+        guild_id INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        state_json TEXT NOT NULL
+    )""")
+    c.commit()
+    c.close()
+ 
+migrate_db()
+ 
+# =====================================================
+# ECONOMY FUNCTIONS
+# =====================================================
+def get_balance(uid:int)->int:
+    c=_connect()
+    r=c.execute("SELECT balance FROM balances WHERE user_id=?",(int(uid),)).fetchone()
+    c.close()
+    return int(r[0]) if r else 0
+ 
+def set_balance(uid:int,b:int):
+    c=_connect()
+    c.execute("""INSERT INTO balances(user_id,balance) VALUES (?,?) 
+                 ON CONFLICT(user_id) DO UPDATE SET balance=excluded.balance""",
+              (int(uid),int(b)))
+    c.commit()
+    c.close()
+ 
+def add_balance(uid:int,a:int):
+    set_balance(uid,get_balance(uid)+int(a))
+ 
+def remove_balance(uid:int,a:int):
+    set_balance(uid,max(0,get_balance(uid)-int(a)))
+ 
+def top_balances()->list[tuple[int,int]]:
+    c=_connect()
+    rows=c.execute("SELECT user_id,balance FROM balances WHERE balance>0 ORDER BY balance DESC").fetchall()
+    c.close()
+    return [(int(u),int(b))for u,b in rows]
+ 
+def economy_stats()->tuple[int,int]:
+    c=_connect()
+    t=int(c.execute("SELECT COALESCE(SUM(balance),0) FROM balances").fetchone()[0])
+    u=int(c.execute("SELECT COUNT(*) FROM balances WHERE balance>0").fetchone()[0])
+    c.close()
+    return u,t
+ 
+# =====================================================
+# SYSTEME PAYOUT
+# =====================================================
+SAC_VALUE=10_000
+CARD_PRICES={"8.1":250_000,"8.2":1_400_000,"8.3":5_000_000,"8.4":15_000_000}
+TIERS=["8.1","8.2","8.3","8.4"]
+DIVISION_COUNT=10
+ 
+def compute_totals(d:dict)->dict:
+    sacs=int(d.get("sacs",0))
+    stuffs=int(d.get("stuffs",0))
+    scoot_price=int(d.get("scoot_price",0))
+    counts={t:int(d.get(t,0))for t in TIERS}
+    
+    sacs_value=sacs*SAC_VALUE
+    stuffs_after_15=int(stuffs*0.85)
+    cards_value=sum(counts[t]*CARD_PRICES[t]for t in TIERS)
+    
+    total_raw=stuffs_after_15+sacs_value-scoot_price-cards_value
+    total_net=max(0,total_raw)
+    per_person=total_net//DIVISION_COUNT
+    
+    return{
+        "sacs":sacs,
+        "sacs_value":sacs_value,
+        "stuffs":stuffs,
+        "stuffs_after_15":stuffs_after_15,
+        "scoot_price":scoot_price,
+        "scoot_user":d.get("scoot_user",None),
+        "counts":counts,
+        "cards_value":cards_value,
+        "total_raw":total_raw,
+        "total":total_net,
+        "per_person":per_person
+    }
+ 
+def build_embed(data:dict)->discord.Embed:
+    t=compute_totals(data)
+    scoot_display=f"{t['scoot_user']} → **{fmt(t['scoot_price'])}** ({fmt_short(t['scoot_price'])})" if t["scoot_user"] else f"**{fmt(t['scoot_price'])}** ({fmt_short(t['scoot_price'])})"
+    
+    lines_cards=[]
+    for tier in TIERS:
+        c=t["counts"][tier]
+        v=c*CARD_PRICES[tier]
+        lines_cards.append(f"• **{tier}** × `{c}` → **{fmt(v)}** ({fmt_short(v)})")
+    
+    e=discord.Embed(
+        title="💸 Payout — Calcul net",
+        description="**Formule :** `(Stuffs × 0.85 + Sacs) − Scoot − Cartes`",
+        color=discord.Color.gold()
+    )
+    
+    e.add_field(
+        name="➕ Entrées",
+        value=(
+            f"🧺 **Sacs**: `{t['sacs']}` → **{fmt(t['sacs_value'])}** silver\n"
+            f"🛡️ **Stuffs (brut)**: **{fmt(t['stuffs'])}** silver\n"
+            f"📉 **Stuffs après -15%**: **{fmt(t['stuffs_after_15'])}** silver"
+        ),
+        inline=False
+    )
+    
+    e.add_field(
+        name="➖ Déductions",
+        value=(
+            f"🛵 **Scoot**: {scoot_display} silver\n"
+            f"🃏 **Cartes (total)**: **-{fmt(t['cards_value'])}** silver"
+        ),
+        inline=False
+    )
+    
+    e.add_field(
+        name="🃏 Détail des cartes",
+        value="\n".join(lines_cards)or"Aucune carte",
+        inline=False
+    )
+    
+    e.add_field(
+        name="✅ Total net à payer",
+        value=f"**{fmt(t['total'])}** silver ({fmt_short(t['total'])})",
+        inline=False
+    )
+    
+    e.add_field(
+        name=f"👥 Par personne (÷{DIVISION_COUNT})",
+        value=f"**{fmt(t['per_person'])}** silver ({fmt_short(t['per_person'])})",
+        inline=False
+    )
+    
+    e.set_footer(text="Admins uniquement — Utilisez les boutons pour remplir les montants")
+    return e
+ 
+# =====================================================
+# PAYOUT MODALS
+# =====================================================
+class MontantsModal(discord.ui.Modal,title="💰 Montants"):
+    sacs=discord.ui.TextInput(label="Sacs",placeholder="0",required=False)
+    stuffs=discord.ui.TextInput(label="Stuffs (brut)",placeholder="0",required=False)
+    
+    def __init__(self,data,user_ids,payout_channel_id,parent_msg):
+        super().__init__()
+        self.data=data
+        self.user_ids=user_ids
+        self.payout_channel_id=payout_channel_id
+        self.parent_msg=parent_msg
+        self.sacs.default=str(self.data.get("sacs",0))
+        self.stuffs.default=str(self.data.get("stuffs",0))
+    
+    async def on_submit(self,i:discord.Interaction):
+        self.data["sacs"]=parse_int_fr(self.sacs.value)
+        self.data["stuffs"]=parse_int_fr(self.stuffs.value)
+        await i.response.defer()
+        e=build_embed(self.data)
+        e.add_field(
+            name=f"👥 Joueurs ({len(self.user_ids)})",
+            value=" ".join(f"<@{u}>"for u in self.user_ids)or"Aucun",
+            inline=False
+        )
+        await self.parent_msg.edit(embed=e,view=PayoutView(self.data,self.user_ids,self.payout_channel_id))
+ 
+class CartesModal(discord.ui.Modal,title="🃏 Cartes"):
+    c81=discord.ui.TextInput(label="8.1",placeholder="0",required=False)
+    c82=discord.ui.TextInput(label="8.2",placeholder="0",required=False)
+    c83=discord.ui.TextInput(label="8.3",placeholder="0",required=False)
+    c84=discord.ui.TextInput(label="8.4",placeholder="0",required=False)
+    
+    def __init__(self,data,user_ids,payout_channel_id,parent_msg):
+        super().__init__()
+        self.data=data
+        self.user_ids=user_ids
+        self.payout_channel_id=payout_channel_id
+        self.parent_msg=parent_msg
+        self.c81.default=str(self.data.get("8.1",0))
+        self.c82.default=str(self.data.get("8.2",0))
+        self.c83.default=str(self.data.get("8.3",0))
+        self.c84.default=str(self.data.get("8.4",0))
+    
+    async def on_submit(self,i:discord.Interaction):
+        self.data["8.1"]=parse_int_fr(self.c81.value)
+        self.data["8.2"]=parse_int_fr(self.c82.value)
+        self.data["8.3"]=parse_int_fr(self.c83.value)
+        self.data["8.4"]=parse_int_fr(self.c84.value)
+        await i.response.defer()
+        e=build_embed(self.data)
+        e.add_field(
+            name=f"👥 Joueurs ({len(self.user_ids)})",
+            value=" ".join(f"<@{u}>"for u in self.user_ids)or"Aucun",
+            inline=False
+        )
+        await self.parent_msg.edit(embed=e,view=PayoutView(self.data,self.user_ids,self.payout_channel_id))
+ 
+class ScootModal(discord.ui.Modal,title="🛵 Scoot"):
+    scoot_price=discord.ui.TextInput(label="Prix du scoot",placeholder="0",required=False)
+    scoot_user=discord.ui.TextInput(label="Utilisateur (@mention ou ID)",placeholder="",required=False)
+    
+    def __init__(self,data,user_ids,payout_channel_id,parent_msg):
+        super().__init__()
+        self.data=data
+        self.user_ids=user_ids
+        self.payout_channel_id=payout_channel_id
+        self.parent_msg=parent_msg
+        self.scoot_price.default=str(self.data.get("scoot_price",0))
+        self.scoot_user.default=self.data.get("scoot_user","")
+    
+    async def on_submit(self,i:discord.Interaction):
+        self.data["scoot_price"]=parse_int_fr(self.scoot_price.value)
+        self.data["scoot_user"]=self.scoot_user.value.strip()
+        await i.response.defer()
+        e=build_embed(self.data)
+        e.add_field(
+            name=f"👥 Joueurs ({len(self.user_ids)})",
+            value=" ".join(f"<@{u}>"for u in self.user_ids)or"Aucun",
+            inline=False
+        )
+        await self.parent_msg.edit(embed=e,view=PayoutView(self.data,self.user_ids,self.payout_channel_id))
+ 
+# =====================================================
+# PAYOUT VIEW
+# =====================================================
+class PayoutView(discord.ui.View):
+    def __init__(self,data,user_ids,payout_channel_id):
+        super().__init__(timeout=None)
+        self.data=data
+        self.user_ids=user_ids
+        self.payout_channel_id=payout_channel_id
+    
+    @discord.ui.button(label="Montants",style=discord.ButtonStyle.primary,emoji="💰")
+    async def montants_btn(self,i:discord.Interaction,_):
+        if not is_admin(i.user):return await deny(i)
+        await i.response.send_modal(MontantsModal(self.data,self.user_ids,self.payout_channel_id,i.message))
+    
+    @discord.ui.button(label="Cartes",style=discord.ButtonStyle.secondary,emoji="🃏")
+    async def cartes_btn(self,i:discord.Interaction,_):
+        if not is_admin(i.user):return await deny(i)
+        await i.response.send_modal(CartesModal(self.data,self.user_ids,self.payout_channel_id,i.message))
+    
+    @discord.ui.button(label="Scoot",style=discord.ButtonStyle.secondary,emoji="🛵")
+    async def scoot_btn(self,i:discord.Interaction,_):
+        if not is_admin(i.user):return await deny(i)
+        await i.response.send_modal(ScootModal(self.data,self.user_ids,self.payout_channel_id,i.message))
+    
+    @discord.ui.button(label="Reset",style=discord.ButtonStyle.danger,emoji="🔄")
+    async def reset_btn(self,i:discord.Interaction,_):
+        if not is_admin(i.user):return await deny(i)
+        for k in ["sacs","stuffs","8.1","8.2","8.3","8.4","scoot_price"]:
+            self.data[k]=0
+        self.data["scoot_user"]=""
+        await i.response.defer()
+        e=build_embed(self.data)
+        e.add_field(
+            name=f"👥 Joueurs ({len(self.user_ids)})",
+            value=" ".join(f"<@{u}>"for u in self.user_ids)or"Aucun",
+            inline=False
+        )
+        await i.message.edit(embed=e,view=PayoutView(self.data,self.user_ids,self.payout_channel_id))
+    
+    @discord.ui.button(label="Valider payout",style=discord.ButtonStyle.success,emoji="✅")
+    async def validate(self,i:discord.Interaction,_):
+        if not is_admin(i.user):return await deny(i)
+        
+        totals=compute_totals(self.data)
+        per_person=totals["per_person"]
+        
+        # Ajouter l'argent directement dans la base de données
+        for uid in self.user_ids:
+            add_balance(uid, per_person)
+        
+        # Ajouter le remboursement scoot si nécessaire
+        if totals["scoot_user"] and totals["scoot_price"]>0:
+            # Extraire l'ID utilisateur de la mention ou utiliser directement
+            scoot_txt=totals["scoot_user"].strip()
+            if scoot_txt.startswith("<@") and scoot_txt.endswith(">"):
+                scoot_id=int(scoot_txt.strip("<@!>"))
+            else:
+                try:
+                    scoot_id=int(scoot_txt)
+                except:
+                    scoot_id=None
+            
+            if scoot_id:
+                add_balance(scoot_id, totals["scoot_price"])
+        
+        # Message de confirmation
+        recap_lines=[
+            "✅ **Payout validé !**",
+            "",
+            f"💰 **{fmt(per_person)}** silver distribués à {len(self.user_ids)} joueurs"
+        ]
+        
+        if totals["scoot_user"] and totals["scoot_price"]>0:
+            recap_lines.append(f"🛵 **{fmt(totals['scoot_price'])}** silver remboursés pour le scoot")
+        
+        await i.response.send_message("\n".join(recap_lines),ephemeral=False)
+ 
+# =====================================================
+# COMMANDE PAYOUT
+# =====================================================
+@bot.tree.command(name="payoutpost",description="Crée un payout (admins uniquement).")
+@app_commands.describe(
+    raid_channel_id="ID du salon du message de groupe",
+    raid_message_id="ID du message du bot de groupe",
+    payout_channel_id="ID du salon bancaire (optionnel, inutilisé maintenant)"
+)
+async def payoutpost(i:discord.Interaction,raid_channel_id:str,raid_message_id:str,payout_channel_id:str="0"):
+    if not is_admin(i.user):
+        return await deny(i)
+    
+    try:
+        rc=i.client.get_channel(int(raid_channel_id)) or await i.client.fetch_channel(int(raid_channel_id))
+        rm=await rc.fetch_message(int(raid_message_id))
+        uids=[m.id for m in rm.mentions]
+        
+        # Données initiales vides
+        data={
+            "sacs":0,
+            "stuffs":0,
+            "8.1":0,
+            "8.2":0,
+            "8.3":0,
+            "8.4":0,
+            "scoot_price":0,
+            "scoot_user":""
+        }
+        
+        e=build_embed(data)
+        e.add_field(
+            name=f"👥 Joueurs ({len(uids)})",
+            value=" ".join(f"<@{u}>"for u in uids)or"Aucun",
+            inline=False
+        )
+        
+        await i.response.send_message(embed=e,view=PayoutView(data,uids,int(payout_channel_id)))
+    except Exception as err:
+        await i.response.send_message(f"❌ Erreur: {err}",ephemeral=True)
+ 
+# =====================================================
+# SYSTEME DE RAID
+# =====================================================
+ROLE_PINGS={
+    "GA":"<@&1446963581990998107>",
+    "OffTank":"<@&1446963639180464319>",
+    "Ironroot":"<@&1446963727311179786>",
+    "Main Heal":"<@&1446963760962076853>",
+    "Damné":"<@&1446963699804803156>",
+    "Frost":"<@&1446963820944818296>",
+    "DPS":"<@&1446963794101403769>",
+    "Scoot":"<@&1446963672193957961>"
+}
+ 
+SLOTS={
+    "GA":1,
+    "OffTank":1,
+    "Ironroot":1,
+    "Main Heal":1,
+    "Damné":1,
+    "Frost":1,
+    "DPS":3,
+    "Scoot":1
+}
+ 
+ICONS={
+    "GA":"🟣",
+    "OffTank":"🛡️",
+    "Ironroot":"🌿",
+    "Main Heal":"💚",
+    "Damné":"🟥",
+    "Frost":"❄️",
+    "DPS":"⚔️",
+    "Scoot":"🟡"
+}
+ 
+MARTEAU_KEYWORDS=["marteau","hammer","🔨"]
+ 
+def normalize_role(t:str)->str|None:
+    tx=(t or "").strip().lower().replace(" ","").replace("_","").replace("-","")
+    m={
+        "ga":"GA",
+        "offtank":"OffTank",
+        "ironroot":"Ironroot",
+        "mainheal":"Main Heal",
+        "heal":"Main Heal",
+        "mainhealer":"Main Heal",
+        "damne":"Damné",
+        "damné":"Damné",
+        "frost":"Frost",
+        "dps":"DPS",
+        "scoot":"Scoot"
+    }
+    return m.get(tx)
+ 
+def is_marteau_word(t:str)->bool:
+    return (t or"").strip().lower() in MARTEAU_KEYWORDS
+ 
+def compute_times(d:str|None):
+    if not d:
+        return "x à x => 1 donjon","x","x",None
+    dt=datetime.strptime(d,"%H:%M")
+    end=dt+timedelta(hours=RAID_DURATION_HOURS)
+    mass=dt-timedelta(minutes=MASS_UP_OFFSET_MIN)
+    mins=int((end-dt).total_seconds()//60)
+    ceil=(mins+59)//60
+    return f"{dt.strftime('%H:%M')} à {end.strftime('%H:%M')} => 1 donjon",mass.strftime('%H:%M'),dt.strftime('%H:%M'),ceil
+ 
+# =====================================================
+# RAID DATABASE
+# =====================================================
+raid_cache:dict[int,dict]={}
+ 
+def default_raid_state()->dict:
+    return{
+        "members":{},
+        "depart":None,
+        "cancelled":False,
+        "hour_page":0,
+        "caller_id":None,
+        "borrow":{}
+    }
+ 
+def save_raid(mid:int,gid:int,cid:int,state:dict):
+    c=_connect()
+    c.execute("""INSERT INTO raids(message_id,guild_id,channel_id,state_json) 
+                 VALUES (?,?,?,?) 
+                 ON CONFLICT(message_id) DO UPDATE SET state_json=excluded.state_json""",
+              (mid,gid,cid,json.dumps(state,ensure_ascii=False)))
+    c.commit()
+    c.close()
+ 
+def _coerce_state(state:dict)->dict:
+    state.setdefault("members",{})
+    state.setdefault("depart",None)
+    state.setdefault("cancelled",False)
+    state.setdefault("hour_page",0)
+    state.setdefault("caller_id",None)
+    state.setdefault("borrow",{})
+    state["members"]={int(k):v for k,v in state["members"].items()}
+    state["borrow"]={int(k):bool(v)for k,v in state["borrow"].items()}
+    if state.get("caller_id")is not None:
+        state["caller_id"]=int(state["caller_id"])
+    return state
+ 
+def load_raid(mid:int)->dict|None:
+    if mid in raid_cache:
+        return raid_cache[mid]
+    c=_connect()
+    r=c.execute("SELECT state_json FROM raids WHERE message_id=?",(mid,)).fetchone()
+    c.close()
+    if not r:
+        return None
+    try:
+        s=_coerce_state(json.loads(r[0]))
+        raid_cache[mid]=s
+        return s
+    except:
+        return None
+ 
+def list_raids()->list[tuple[int,int,int,dict]]:
+    c=_connect()
+    rows=c.execute("SELECT message_id,guild_id,channel_id,state_json FROM raids").fetchall()
+    c.close()
+    out=[]
+    for mid,gid,cid,s in rows:
+        try:
+            state=_coerce_state(json.loads(s))
+            out.append((int(mid),int(gid),int(cid),state))
+        except:
+            continue
+    return out
+ 
+def raid_counts(s:dict)->dict[str,int]:
+    cnt={k:0 for k in SLOTS}
+    for r in s.get("members",{}).values():
+        if r in cnt:
+            cnt[r]+=1
+    return cnt
+ 
+def raid_is_full(s:dict)->bool:
+    cnt=raid_counts(s)
+    return all(cnt[k]>=SLOTS[k]for k in SLOTS)
+ 
+def raid_locked(s:dict)->bool:
+    return bool(s.get("cancelled"))or raid_is_full(s)
+ 
+# =====================================================
+# RAID PERMISSIONS
+# =====================================================
+def has_raid_manager_role(m:discord.Member)->bool:
+    return any(r.id==RAID_MANAGER_ROLE_ID for r in m.roles)
+ 
+def can_manage_raid(m:discord.Member)->bool:
+    return bool(m.guild_permissions.administrator)or has_raid_manager_role(m)
+ 
+# =====================================================
+# RAID MESSAGE
+# =====================================================
+def build_raid_message(g:discord.Guild,mid:int)->str:
+    s=load_raid(mid)or default_raid_state()
+    raid_line,mass,depart,scoot=compute_times(s.get("depart"))
+    cancel=s.get("cancelled",False)
+    
+    slots={k:[]for k in SLOTS}
+    for uid,role in s.get("members",{}).items():
+        m=g.get_member(int(uid))
+        if m and role in slots:
+            slots[role].append(m.mention)
+    
+    tot=sum(len(v)for v in slots.values())
+    max_tot=sum(SLOTS.values())
+    
+    caller_txt="—"
+    cid=s.get("caller_id")
+    if cid:
+        cm=g.get_member(int(cid))
+        caller_txt=cm.mention if cm else f"<@{cid}>"
+    
+    borrow_lines=[(g.get_member(int(u)).mention if g.get_member(int(u)) else f"<@{u}>")
+                  for u,v in(s.get("borrow")or {}).items()if v]
+    
+    lines=[
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+        "🏰 **MARTLOCK — PORTAIL**",
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+        f"🔗 {PING_CHANNEL_LINK}",
+        "",
+        "🕒 **Raid**",
+        f"• ⏱️ {raid_line}",
+        f"• ⚡ Mass UP : **{mass}**",
+        f"• 🚀 Départ : **{depart}**"
+    ]
+    
+    if scoot is not None:
+        lines.append(f"• 💰 Scoot payé : **{scoot}m** (1m/heure)")
+    
+    if cancel:
+        lines+=["","❌ **RAID ANNULÉ**",""]
+    
+    lines+=[
+        "",
+        "🔨 **Marteau**",
+        f"• {caller_txt}",
+        "",
+        "🧰 **Stuff à prêter**"
+    ]+(borrow_lines if borrow_lines else ["—"])
+    
+    lines+=[
+        "",
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+        f"👥 **GROUPE** — {tot} / {max_tot}",
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+        ""
+    ]
+    
+    for role,maxv in SLOTS.items():
+        who=" ".join(slots[role])if slots[role]else"—"
+        ic=ICONS.get(role,"•")
+        lines.append(f"{ic} **{role}** ({len(slots[role])}/{maxv}) → {who}")
+    
+    lines+=[
+        "",
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+        "⚙️ **#forcecityoverload true**",
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    ]
+    
+    return "\n".join(lines)
+ 
+# =====================================================
+# RAID UI COMPONENTS
+# =====================================================
+def build_24h_halfhour_options(page:int)->list[discord.SelectOption]:
+    all_t=[f"{h:02d}:{m:02d}"for h in range(24)for m in(0,30)]
+    if page<=0:
+        part=all_t[:24]
+        opts=[discord.SelectOption(label=t,value=t)for t in part]
+        opts.append(discord.SelectOption(label="➡️ Plus tard (12:00 → 23:30)",value="__next__"))
+        return opts
+    part=all_t[24:]
+    opts=[discord.SelectOption(label=t,value=t)for t in part]
+    opts.append(discord.SelectOption(label="⬅️ Retour (00:00 → 11:30)",value="__prev__"))
+    return opts
+ 
+class SlotSelect(discord.ui.Select):
+    def __init__(self,mid:int):
+        super().__init__(
+            placeholder="Choisis ton rôle",
+            min_values=1,
+            max_values=1,
+            options=[discord.SelectOption(label=s,value=s)for s in SLOTS],
+            custom_id=f"raid:{mid}:slot"
+        )
+        self.mid=mid
+    
+    async def callback(self,i:discord.Interaction):
+        v:"RaidView"=self.view
+        v.pending_role[i.user.id]=self.values[0]
+        await i.response.send_message("✅ Rôle sélectionné.",ephemeral=True)
+ 
+class BorrowSelect(discord.ui.Select):
+    def __init__(self,mid:int):
+        super().__init__(
+            placeholder="🧰 Stuff à prêter ?",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label="Oui",value="yes",emoji="🧰"),
+                discord.SelectOption(label="Non",value="no",emoji="✅")
+            ],
+            custom_id=f"raid:{mid}:borrow"
+        )
+        self.mid=mid
+    
+    async def callback(self,i:discord.Interaction):
+        v:"RaidView"=self.view
+        v.pending_borrow[i.user.id]=(self.values[0]=="yes")
+        await i.response.send_message("✅ Choix enregistré.",ephemeral=True)
+ 
+class TimeSelect(discord.ui.Select):
+    def __init__(self,mid:int):
+        self.mid=mid
+        st=load_raid(mid)or default_raid_state()
+        page=int(st.get("hour_page",0))
+        super().__init__(
+            placeholder="⏰ Heure départ (ADMIN)",
+            min_values=1,
+            max_values=1,
+            options=build_24h_halfhour_options(page),
+            custom_id=f"raid:{mid}:time"
+        )
+    
+    async def callback(self,i:discord.Interaction):
+        if not i.guild or not i.message or not i.channel:
+            return await i.response.send_message("❌ Impossible.",ephemeral=True)
+        if not isinstance(i.user,discord.Member)or not can_manage_raid(i.user):
+            return await i.response.send_message("❌ Permission insuffisante.",ephemeral=True)
+        
+        mid=i.message.id
+        st=load_raid(mid)
+        if not st:
+            return await i.response.send_message("❌ Raid introuvable.",ephemeral=True)
+        
+        choice=self.values[0]
+        v:"RaidView"=self.view
+        
+        if choice=="__next__":
+            st["hour_page"]=1
+            raid_cache[mid]=st
+            save_raid(mid,i.guild.id,i.channel.id,st)
+            v.rebuild_time_select()
+            await i.response.defer(ephemeral=True)
+            await i.message.edit(content=build_raid_message(i.guild,mid),view=v)
+            return await i.followup.send("➡️ Horaires 12:00 → 23:30.",ephemeral=True)
+        
+        if choice=="__prev__":
+            st["hour_page"]=0
+            raid_cache[mid]=st
+            save_raid(mid,i.guild.id,i.channel.id,st)
+            v.rebuild_time_select()
+            await i.response.defer(ephemeral=True)
+            await i.message.edit(content=build_raid_message(i.guild,mid),view=v)
+            return await i.followup.send("⬅️ Horaires 00:00 → 11:30.",ephemeral=True)
+        
+        st["depart"]=choice
+        raid_cache[mid]=st
+        save_raid(mid,i.guild.id,i.channel.id,st)
+        await i.response.defer(ephemeral=True)
+        await i.message.edit(content=build_raid_message(i.guild,mid),view=v)
+        await i.followup.send(f"🕒 Heure définie : **{choice}**",ephemeral=True)
+ 
+class BecomeCallerButton(discord.ui.Button):
+    def __init__(self,mid:int):
+        super().__init__(
+            label="🔨 Je suis Marteau",
+            style=discord.ButtonStyle.primary,
+            custom_id=f"raid:{mid}:become_caller"
+        )
+        self.mid=mid
+    
+    async def callback(self,i:discord.Interaction):
+        if not i.guild or not i.message or not i.channel:
+            return await i.response.send_message("❌ Impossible.",ephemeral=True)
+        if not isinstance(i.user,discord.Member)or not can_manage_raid(i.user):
+            return await i.response.send_message("❌ Permission insuffisante.",ephemeral=True)
+        
+        mid=i.message.id
+        st=load_raid(mid)
+        if not st:
+            return await i.response.send_message("❌ Raid introuvable.",ephemeral=True)
+        
+        st["caller_id"]=int(i.user.id)
+        raid_cache[mid]=st
+        save_raid(mid,i.guild.id,i.channel.id,st)
+        await i.response.defer(ephemeral=True)
+        await i.message.edit(content=build_raid_message(i.guild,mid),view=RaidView(mid))
+        await i.followup.send("🔨 Tu es maintenant Marteau.",ephemeral=True)
+ 
+class RemoveCallerButton(discord.ui.Button):
+    def __init__(self,mid:int):
+        super().__init__(
+            label="🧹 Retirer Marteau",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"raid:{mid}:remove_caller"
+        )
+        self.mid=mid
+    
+    async def callback(self,i:discord.Interaction):
+        if not i.guild or not i.message or not i.channel:
+            return await i.response.send_message("❌ Impossible.",ephemeral=True)
+        if not isinstance(i.user,discord.Member)or not can_manage_raid(i.user):
+            return await i.response.send_message("❌ Permission insuffisante.",ephemeral=True)
+        
+        mid=i.message.id
+        st=load_raid(mid)
+        if not st:
+            return await i.response.send_message("❌ Raid introuvable.",ephemeral=True)
+        
+        st["caller_id"]=None
+        raid_cache[mid]=st
+        save_raid(mid,i.guild.id,i.channel.id,st)
+        await i.response.defer(ephemeral=True)
+        await i.message.edit(content=build_raid_message(i.guild,mid),view=RaidView(mid))
+        await i.followup.send("🧹 Marteau retiré.",ephemeral=True)
+ 
+class ValidateButton(discord.ui.Button):
+    def __init__(self,mid:int):
+        super().__init__(
+            label="✅ Valider / Changer",
+            style=discord.ButtonStyle.success,
+            custom_id=f"raid:{mid}:validate"
+        )
+        self.mid=mid
+    
+    async def callback(self,i:discord.Interaction):
+        v:"RaidView"=self.view
+        if not i.guild or not i.message or not i.channel:
+            return await i.response.send_message("❌ Impossible.",ephemeral=True)
+        
+        mid=i.message.id
+        st=load_raid(mid)
+        if not st:
+            return await i.response.send_message("❌ Raid introuvable.",ephemeral=True)
+        
+        if raid_locked(st):
+            if st.get("cancelled"):
+                return await i.response.send_message("❌ Raid annulé.",ephemeral=True)
+            return await i.response.send_message("❌ Groupe complet.",ephemeral=True)
+        
+        chosen=v.pending_role.get(i.user.id)
+        if not chosen:
+            return await i.response.send_message("❌ Choisis un rôle dans le menu.",ephemeral=True)
+        
+        if i.user.id not in v.pending_borrow:
+            return await i.response.send_message("❌ Dis si tu as besoin de stuff à prêter.",ephemeral=True)
+        
+        if i.user.id not in st["members"] and list(st["members"].values()).count(chosen)>=SLOTS[chosen]:
+            return await i.response.send_message("❌ Ce rôle est complet.",ephemeral=True)
+        
+        st["members"][i.user.id]=chosen
+        st["borrow"][i.user.id]=bool(v.pending_borrow.get(i.user.id,False))
+        raid_cache[mid]=st
+        save_raid(mid,i.guild.id,i.channel.id,st)
+        await i.message.edit(content=build_raid_message(i.guild,mid),view=RaidView(mid))
+        await i.response.send_message("✅ Inscription mise à jour.",ephemeral=True)
+ 
+class WithdrawButton(discord.ui.Button):
+    def __init__(self,mid:int):
+        super().__init__(
+            label="❌ Se retirer",
+            style=discord.ButtonStyle.danger,
+            custom_id=f"raid:{mid}:withdraw"
+        )
+        self.mid=mid
+    
+    async def callback(self,i:discord.Interaction):
+        if not i.guild or not i.message or not i.channel:
+            return await i.response.send_message("❌ Impossible.",ephemeral=True)
+        
+        mid=i.message.id
+        st=load_raid(mid)
+        if not st:
+            return await i.response.send_message("❌ Raid introuvable.",ephemeral=True)
+        
+        st["members"].pop(i.user.id,None)
+        st.get("borrow",{}).pop(i.user.id,None)
+        if st.get("caller_id")==int(i.user.id):
+            st["caller_id"]=None
+        
+        raid_cache[mid]=st
+        save_raid(mid,i.guild.id,i.channel.id,st)
+        await i.message.edit(content=build_raid_message(i.guild,mid),view=RaidView(mid))
+        await i.response.send_message("✅ Retiré.",ephemeral=True)
+ 
+class CancelButton(discord.ui.Button):
+    def __init__(self,mid:int):
+        super().__init__(
+            label="🛑 Annuler le raid",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"raid:{mid}:cancel"
+        )
+        self.mid=mid
+    
+    async def callback(self,i:discord.Interaction):
+        if not i.guild or not i.message or not i.channel:
+            return await i.response.send_message("❌ Impossible.",ephemeral=True)
+        if not isinstance(i.user,discord.Member)or not can_manage_raid(i.user):
+            return await i.response.send_message("❌ Permission insuffisante.",ephemeral=True)
+        
+        mid=i.message.id
+        st=load_raid(mid)
+        if not st:
+            return await i.response.send_message("❌ Raid introuvable.",ephemeral=True)
+        
+        st["cancelled"]=True
+        raid_cache[mid]=st
+        save_raid(mid,i.guild.id,i.channel.id,st)
+        await i.message.channel.send("❌ **Le raid Martlock Portail a été annulé.**")
+        await i.message.edit(content=build_raid_message(i.guild,mid),view=None)
+        await i.response.send_message("✅ Raid annulé.",ephemeral=True)
+ 
+class RaidView(discord.ui.View):
+    def __init__(self,mid:int):
+        super().__init__(timeout=None)
+        self.mid=mid
+        self.pending_role={}
+        self.pending_borrow={}
+        self.slot_select=SlotSelect(mid)
+        self.borrow_select=BorrowSelect(mid)
+        self.time_select=TimeSelect(mid)
+        for item in [
+            self.slot_select,
+            self.borrow_select,
+            self.time_select,
+            BecomeCallerButton(mid),
+            RemoveCallerButton(mid),
+            ValidateButton(mid),
+            WithdrawButton(mid),
+            CancelButton(mid)
+        ]:
+            self.add_item(item)
+    
+    def rebuild_time_select(self):
+        try:
+            self.remove_item(self.time_select)
+        except:
+            pass
+        self.time_select=TimeSelect(self.mid)
+        self.add_item(self.time_select)
+ 
+# =====================================================
+# RAID COMMANDS
+# =====================================================
+@bot.command(name="raid")
+async def raid_prefix(ctx:commands.Context):
+    if not ctx.guild:
+        return await ctx.send("❌ Utilise ça dans un serveur.")
+    if not isinstance(ctx.author,discord.Member)or not can_manage_raid(ctx.author):
+        return await ctx.send("❌ Tu n'as pas la permission.")
+    
+    msg=await ctx.send("Création du raid…")
+    st=default_raid_state()
+    raid_cache[msg.id]=st
+    save_raid(msg.id,ctx.guild.id,ctx.channel.id,st)
+    await msg.edit(content=build_raid_message(ctx.guild,msg.id),view=RaidView(msg.id))
+ 
+@bot.command(name="manquant")
+async def manquant_prefix(ctx:commands.Context,message_id:int):
+    if not ctx.guild:
+        return await ctx.send("❌ Utilise ça dans un serveur.")
+    if not isinstance(ctx.author,discord.Member)or not can_manage_raid(ctx.author):
+        return await ctx.send("❌ Tu n'as pas la permission.")
+    
+    st=load_raid(int(message_id))
+    if not st:
+        return await ctx.send("❌ Raid introuvable.")
+    
+    missing=[ROLE_PINGS[r]for r,m in SLOTS.items() if list(st["members"].values()).count(r)<m]
+    if not missing:
+        return await ctx.send("✅ Aucun rôle manquant.")
+    
+    await ctx.send("🚨 **Rôles manquants :**\n"+" ".join(missing))
+ 
+@bot.command(name="prio")
+async def prio_prefix(ctx:commands.Context,message_id:int,member:discord.Member,*,role:str):
+    if not ctx.guild:
+        return await ctx.send("❌ Utilise ça dans un serveur.")
+    if not isinstance(ctx.author,discord.Member)or not can_manage_raid(ctx.author):
+        return await ctx.send("❌ Tu n'as pas la permission.")
+    
+    mid=int(message_id)
+    raid_cache.pop(mid,None)
+    st=load_raid(mid)
+    if not st:
+        return await ctx.send("❌ Raid introuvable.")
+    
+    if is_marteau_word(role):
+        st["caller_id"]=int(member.id)
+        raid_cache[mid]=st
+    else:
+        r=normalize_role(role)
+        if not r:
+            return await ctx.send(f"❌ Rôle invalide. Possibles: {', '.join(SLOTS.keys())} ou `marteau`")
+        st["members"][member.id]=r
+        st.setdefault("borrow",{})
+        st["borrow"].setdefault(int(member.id),False)
+        raid_cache[mid]=st
+    
+    c=_connect()
+    row=c.execute("SELECT guild_id,channel_id FROM raids WHERE message_id=?",(mid,)).fetchone()
+    c.close()
+    if not row:
+        return await ctx.send("❌ Raid introuvable.")
+    
+    raid_guild_id,raid_channel_id=int(row[0]),int(row[1])
+    save_raid(mid,raid_guild_id,raid_channel_id,st)
+    
+    try:
+        rc=ctx.guild.get_channel(raid_channel_id)or await ctx.guild.fetch_channel(raid_channel_id)
+        rm=await rc.fetch_message(mid)
+        await rm.edit(content=build_raid_message(ctx.guild,mid),view=RaidView(mid))
+    except:
+        pass
+    
+    if is_marteau_word(role):
+        await ctx.send(f"✅ **PRIO Marteau** → {member.mention}")
+    else:
+        await ctx.send(f"✅ **PRIO appliquée** → {member.mention} en **{st['members'][member.id]}**")
+ 
+@bot.command(name="unprio")
+async def unprio_prefix(ctx:commands.Context,message_id:int,member:discord.Member,role:str|None=None):
+    if not ctx.guild:
+        return await ctx.send("❌ Utilise ça dans un serveur.")
+    if not isinstance(ctx.author,discord.Member)or not can_manage_raid(ctx.author):
+        return await ctx.send("❌ Tu n'as pas la permission.")
+    
+    mid=int(message_id)
+    raid_cache.pop(mid,None)
+    st=load_raid(mid)
+    if not st:
+        return await ctx.send("❌ Raid introuvable.")
+    
+    removed=False
+    rm_m=False
+    if role is not None and is_marteau_word(role):
+        if st.get("caller_id")==int(member.id):
+            st["caller_id"]=None
+            removed=True
+            rm_m=True
+    else:
+        if member.id in st.get("members",{}):
+            st["members"].pop(member.id,None)
+            st.get("borrow",{}).pop(member.id,None)
+            removed=True
+    
+    raid_cache[mid]=st
+    c=_connect()
+    row=c.execute("SELECT guild_id,channel_id FROM raids WHERE message_id=?",(mid,)).fetchone()
+    c.close()
+    if not row:
+        return await ctx.send("❌ Raid introuvable.")
+    
+    gid,cid=int(row[0]),int(row[1])
+    save_raid(mid,gid,cid,st)
+    
+    try:
+        rc=ctx.guild.get_channel(cid)or await ctx.guild.fetch_channel(cid)
+        rm=await rc.fetch_message(mid)
+        await rm.edit(content=build_raid_message(ctx.guild,mid),view=RaidView(mid))
+    except:
+        pass
+    
+    if not removed:
+        return await ctx.send(f"✅ Rien à retirer pour {member.mention}.")
+    if rm_m:
+        return await ctx.send(f"✅ **Marteau retiré** → {member.mention}")
+    return await ctx.send(f"✅ **PRIO retirée** → {member.mention}")
+ 
+@bot.command(name="loot")
+async def loot_prefix(ctx:commands.Context):
+    if not isinstance(ctx.author,discord.Member)or not can_manage_raid(ctx.author):
+        return await ctx.send("❌ Tu n'as pas la permission.")
+    
+    msg="\n".join([
+        "📦 **Loot list par rôle pour les raids !**","",
+        "**Main tank**","→ silver, carte, energie ava, Cape, sac","",
+        "**Offtank**","→ tête (tissu, cuir, plaque)","",
+        "**Great Arcane / cobre**","→ torse (tissu, cuir, plaque)","",
+        "**Main heal**","→ Loot au sol et stack avec les chests","",
+        "**Ironroot**","→ chaussures (tissu, cuir, plaque)","",
+        "**Shadowcaller**","→ arme secondaire","",
+        "**Frost**","→ arme magique (givre, beni, damne, esoterique, feu)","",
+        "**Dps 1**","→ arme chasseur (changeforme, lance, Dague, arc, bâton, naturelle)","",
+        "**Dps 2**","→ arme forgeron (arbalete, gant, marteau, masse, hache, épée)","",
+        "**Dps 3**","→ Artos, relique, éclat, trésors"
+    ])
+    await ctx.send(msg)
+ 
+# =====================================================
+# ECONOMY COMMANDS
+# =====================================================
+@bot.command(name="silver")
+async def silver_prefix(ctx:commands.Context,member:discord.Member|None=None):
+    tgt=member or ctx.author
+    await ctx.send(f"💎 {tgt.mention} → **{fmt(get_balance(tgt.id))} silver**")
+ 
+@bot.command(name="economy")
+async def economy_prefix(ctx:commands.Context):
+    u,t=economy_stats()
+    members=ctx.guild.member_count if ctx.guild else 0
+    e=discord.Embed(title="🌈 Économie",color=discord.Color.blurple())
+    e.add_field(name="Total silver",value=f"**{fmt(t)}**",inline=False)
+    e.add_field(name="Utilisateurs avec un solde",value=f"**{fmt(u)}**",inline=True)
+    e.add_field(name="Membres du serveur",value=f"**{fmt(members)}**",inline=True)
+    await ctx.send(embed=e)
+ 
+class TopView(discord.ui.View):
+    def __init__(self,rows:list[tuple[int,int]],guild:discord.Guild):
+        super().__init__(timeout=180)
+        self.rows=rows
+        self.guild=guild
+        self.page=0
+    
+    def build(self)->str:
+        s=self.page*10
+        e=s+10
+        pages=max(1,(len(self.rows)+9)//10)
+        out=["🏆 **Top Silver**",f"📄 Page **{self.page+1}/{pages}**",""]
+        for i,(uid,bal) in enumerate(self.rows[s:e],start=s+1):
+            m=self.guild.get_member(int(uid))
+            name=m.mention if m else f"`{uid}`"
+            out.append(f"**{i:>2}.** {name} — **{fmt(int(bal))}**")
+        return "\n".join(out)
+    
+    @discord.ui.button(label="⬅️",style=discord.ButtonStyle.secondary)
+    async def prev(self,i:discord.Interaction,_):
+        await i.response.defer()
+        if self.page>0:
+            self.page-=1
+            await i.message.edit(content=self.build(),view=self)
+    
+    @discord.ui.button(label="➡️",style=discord.ButtonStyle.secondary)
+    async def next(self,i:discord.Interaction,_):
+        await i.response.defer()
+        if (self.page+1)*10<len(self.rows):
+            self.page+=1
+            await i.message.edit(content=self.build(),view=self)
+ 
+@bot.command(name="top")
+async def top_prefix(ctx:commands.Context):
+    if not ctx.guild:
+        return await ctx.send("❌ Utilise ça dans un serveur.")
+    rows=top_balances()
+    if not rows:
+        return await ctx.send("Aucune donnée.")
+    view=TopView(rows,ctx.guild)
+    await ctx.send(view.build(),view=view)
+ 
+# =====================================================
+# ADMIN MONEY COMMANDS
+# =====================================================
+@bot.group(name="add",invoke_without_command=True)
+@commands.has_permissions(administrator=True)
+async def add_group(ctx:commands.Context):
+    await ctx.send("Utilise : `!add money @user montant`")
+ 
+@add_group.command(name="money")
+@commands.has_permissions(administrator=True)
+async def add_money_prefix(ctx:commands.Context,member:discord.Member,amount:int):
+    if amount<=0:
+        return await ctx.send("❌ Montant invalide.")
+    add_balance(member.id,amount)
+    await ctx.send(f"💰 +{fmt(amount)} silver → {member.mention} (Total: **{fmt(get_balance(member.id))}**)")
+ 
+@bot.group(name="remove",invoke_without_command=True)
+@commands.has_permissions(administrator=True)
+async def remove_group(ctx:commands.Context):
+    await ctx.send("Utilise : `!remove money @user montant`")
+ 
+@remove_group.command(name="money")
+@commands.has_permissions(administrator=True)
+async def remove_money_prefix(ctx:commands.Context,member:discord.Member,amount:int):
+    if amount<=0:
+        return await ctx.send("❌ Montant invalide.")
+    before=get_balance(member.id)
+    rem=min(amount,before)
+    remove_balance(member.id,rem)
+    await ctx.send(f"💸 -{fmt(rem)} silver → {member.mention} (Avant: **{fmt(before)}** | Total: **{fmt(get_balance(member.id))}**)")
+ 
+# =====================================================
+# ERROR HANDLER
+# =====================================================
+@bot.event
+async def on_command_error(ctx:commands.Context,error:Exception):
+    if isinstance(error,commands.CommandNotFound):
+        return await ctx.send("❌ Commande inconnue.")
+    if isinstance(error,commands.MissingRequiredArgument):
+        return await ctx.send("❌ Argument manquant.")
+    if isinstance(error,commands.BadArgument):
+        return await ctx.send("❌ Mauvais argument.")
+    if isinstance(error,commands.MissingPermissions):
+        return await ctx.send("❌ Tu n'as pas la permission.")
+    err_txt="".join(traceback.format_exception_only(type(error),error)).strip()
+    await ctx.send(f"❌ Erreur: `{err_txt}`")
+ 
+# =====================================================
+# BOT READY
+# =====================================================
+@bot.event
+async def on_ready():
+    restored=0
+    for mid,gid,cid,state in list_raids():
+        raid_cache[mid]=state
+        bot.add_view(RaidView(mid))
+        restored+=1
+    
+    try:
+        await bot.tree.sync()
+    except:
+        pass
+    
+    print(f"✅ Bot connecté : {bot.user} (ID: {bot.user.id})")
+    print(f"♻️ Raid views restaurées: {restored}")
+    print("✅ Commande slash /payoutpost synchronisée.")
+    print("🚀 Bot opérationnel — toutes les commandes sont prêtes.")
+ 
+# =====================================================
+# LANCEMENT
+# =====================================================
+bot.run(TOKEN)
+ 
